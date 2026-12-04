@@ -153,3 +153,83 @@ def test_cli_output_arg(tmp_path):
     args = parse_args(base + ["--output", "ambient_metrics_json=/x/y.json"])
     assert str(output_path(args)) == "/x/y.json"
     assert output_path(parse_args(base)) == tmp_path / "m_ambient_metrics.json"
+
+
+# ---------------------------------------------------------------- genotype (mixed strains)
+
+from run import fit_rho  # noqa: E402
+
+
+def test_fit_rho_recovers_contamination():
+    rng = np.random.default_rng(3)
+    true = np.array([0.0, 0.05, 0.2, 0.5])
+    cell = np.repeat(np.arange(4), 4000)
+    n = rng.integers(1, 4, size=cell.size).astype(float)
+    f = rng.uniform(0.2, 0.8, size=cell.size)
+    k = rng.binomial(n.astype(int), true[cell] * f).astype(float)
+    rho = fit_rho(k, n, f, cell, 4)
+    assert rho[0] == 0
+    assert np.allclose(rho[1:], true[1:], atol=0.02)
+
+
+@pytest.fixture
+def mixed_strains():
+    """2 strains, 3 SNPs: s0 BL6-ALT error (excluded), s1 CAST 1/1, s2 low coverage."""
+    rng = np.random.default_rng(5)
+    n_cells, n_genes = 60, 20
+    strain = np.array(["BL6"] * 30 + ["CAST"] * 30)
+    rho = rng.uniform(0.05, 0.4, size=n_cells)
+    snp_info = pd.DataFrame({
+        "gt_BL6": ["0/1", "0/0", "0/0"], "gt_CAST": ["1/1", "1/1", "1/1"],
+        "alt_frac_all": [0.5, 0.5, 0.5], "dp_total": [1e4, 1e4, 5.0],
+    })
+    DP = np.zeros((n_cells, 3), dtype=int)
+    AD = np.zeros_like(DP)
+    DP[:, :2] = 400
+    own_alt = (strain == "CAST").astype(float)
+    p = (1 - rho) * own_alt + rho * 0.5     # background is half BL6, half CAST
+    AD[:, 1] = rng.binomial(400, p)
+    AD[:, 0] = rng.binomial(400, 0.5, size=n_cells)
+    cells = [f"c{i}" for i in range(n_cells)]
+    X = rng.poisson(50, size=(n_cells, n_genes))
+    raw = _adata(X, cells, [f"g{j}" for j in range(n_genes)])
+    raw.obsm["AD"], raw.obsm["DP"] = csr_matrix(AD), csr_matrix(DP)
+    raw.uns["snp_info"] = snp_info
+    demux = pd.DataFrame({"pool_id": "p", "cell_id": cells, "strain": strain,
+                          "multiplet": False})
+    return raw, demux, rho
+
+
+def test_genotype_passthrough_and_oracle(mixed_strains):
+    raw, demux, rho = mixed_strains
+    m0 = compute_metrics(raw, raw.copy(), demux=demux)
+    assert m0["genotype"] is True and m0["barnyard"] is False
+    assert m0["geno_n_snps_used"] == 1           # BL6 het site + low-coverage site dropped
+    assert m0["geno_all_n_cells"] == 60
+    assert m0["geno_all_removed_median"] == pytest.approx(0)
+    assert m0["geno_all_cont_median"] == pytest.approx(np.median(rho), abs=0.03)
+    assert m0["geno_all_kendall_tau"] is None    # nothing removed: no ranking
+
+    X = raw.X.toarray() * (1 - rho)[:, None]
+    oracle = _adata(X, list(raw.obs_names), list(raw.var_names))
+    m1 = compute_metrics(raw, oracle, demux=demux)
+    assert m1["geno_all_removed_median"] == pytest.approx(np.median(rho), abs=0.01)
+    assert m1["geno_all_kendall_tau"] > 0.6
+    assert m1["geno_all_rmsle"] < 0.05
+    assert m1["geno_CAST_n_cells"] == 30
+
+
+def test_genotype_skips_multiplets_and_unlabelled(mixed_strains):
+    raw, demux, _ = mixed_strains
+    demux = demux.copy()
+    demux.loc[0, "multiplet"] = True
+    demux.loc[1, "strain"] = None
+    m = compute_metrics(raw, raw.copy(), demux=demux)
+    assert m["geno_n_multiplets_skipped"] == 1
+    assert m["geno_n_cells_no_label"] == 1
+    assert m["geno_all_n_cells"] == 58
+
+
+def test_no_genotype_data_gives_false(raw):
+    m = compute_metrics(raw, raw[:10].copy())
+    assert m["genotype"] is False

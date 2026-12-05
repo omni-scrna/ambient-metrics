@@ -43,7 +43,7 @@ In a human cell, counts on mouse genes can only be ambient RNA (and vice versa).
 Pools without both species give `barnyard: false` and `None` for these keys.
 
 ### Genotype (mixed-strain pools, e.g. `janssen_kidney_2023`)
-Port of the genotype-based background estimate of Janssen et al. 2023 ([Hellmann-Lab/scRNA-seq_Contamination](https://github.com/Hellmann-Lab/scRNA-seq_Contamination)). Needs the cellsnp-lite allele counts in the raw h5ad (`obsm['AD']`, `obsm['DP']`, cells × SNPs) and `uns['snp_info']` (one row per SNP column: `gt_<strain>`, `alt_frac_all`, `dp_total`), plus a DEMUX `strain` column.
+Port of the genotype-based background estimate of Janssen et al. 2023 ([Hellmann-Lab/scRNA-seq_Contamination](https://github.com/Hellmann-Lab/scRNA-seq_Contamination)). Needs the cellsnp-lite allele counts in the raw h5ad (`uns['genotype']` = `AD`, `DP`: genotyped barcodes × SNPs, sparse, with their `barcodes`) and `uns['snp_info']` (one row per SNP column: `gt_<strain>`, `alt_frac_all`, `dp_total`), plus a DEMUX `strain` column.
 
 At a SNP where a cell's strain is homozygous, reads of the other allele are background. With `f` the share of that allele in the background pool (pseudobulk over all genotyped barcodes), the foreign reads are Binomial(n, ρ·f); ρ, the cell's background fraction, is fit per cell by maximum likelihood. Dividing by `f` corrects for background from same-genotype cells, which no SNP can see. Compared with the original: every homozygous site counts (not only strain-specific ones), sites with a non-0/0 call in BL6 (the reference strain, so any call there is an error) are dropped, and only SNPs with `dp_total ≥ --min_site_depth` (100) are used.
 

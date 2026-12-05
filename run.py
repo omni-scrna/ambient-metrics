@@ -19,7 +19,7 @@ counts of the same cells (`rawdata_h5ad`), and writes one flat JSON of scalars.
    a cell's strain is homozygous, reads of the other allele are background.
    A per-cell background fraction is fit from them (Janssen et al. 2023) and
    compared with the fraction each method removed from that cell (Kendall
-   tau, RMSLE). Datasets without obsm AD/DP give `genotype: false`.
+   tau, RMSLE). Datasets without uns['genotype'] AD/DP give `genotype: false`.
 
 Everything is aligned by barcode and gene NAME, never by position: methods
 may reorder cells and genes. A name-independent check (correlation of matched
@@ -337,7 +337,7 @@ def genotype_metrics(R, Xf, cells, AD, DP, snp_info, demux, min_site_depth=100):
     if demux is None or "strain" not in demux.columns or not strains:
         return m
     if AD.shape[1] != len(snp_info) or DP.shape != AD.shape:
-        raise ValueError("obsm AD/DP columns don't match uns['snp_info'] rows")
+        raise ValueError("uns['genotype'] AD/DP columns don't match uns['snp_info'] rows")
 
     G = _gt_codes(snp_info, strains)
     alt_frac = pd.to_numeric(snp_info["alt_frac_all"], errors="coerce").to_numpy(dtype=float)
@@ -406,6 +406,28 @@ def genotype_metrics(R, Xf, cells, AD, DP, snp_info, demux, min_site_depth=100):
     return m
 
 
+def allele_counts(adata, cells=None):
+    """AD, DP (cells x SNPs, csr) for `cells` (default: adata.obs_names).
+
+    Read from uns['genotype'] = {AD, DP, barcodes}: genotyped barcodes x SNPs,
+    row i = barcodes[i]. Cells that were not genotyped get zero rows. Returns
+    None when the dataset has no allele counts."""
+    g = adata.uns.get("genotype") if hasattr(adata.uns, "get") else None
+    if g is None or "AD" not in g or "DP" not in g:
+        return None
+    cells = adata.obs_names if cells is None else cells
+    bcs = pd.Index(np.asarray(g["barcodes"]).astype(str))
+    idx = bcs.get_indexer(pd.Index(cells).astype(str))
+    present = idx >= 0
+    keep = sp.diags(present.astype(np.float64))
+
+    def rows(M):
+        M = sp.csr_matrix(M)
+        return sp.csr_matrix(keep @ M[np.where(present, idx, 0)])
+
+    return rows(g["AD"]), rows(g["DP"])
+
+
 def compute_metrics(raw, out, demux=None, seed=0, min_site_depth=100):
     """All metrics for one method output `out` vs. the raw droplets `raw` (AnnData)."""
     m, R, Xf, out = align(raw, out)
@@ -415,11 +437,10 @@ def compute_metrics(raw, out, demux=None, seed=0, min_site_depth=100):
     else:
         gene_species = np.full(out.n_vars, None, dtype=object)
     m.update(barnyard_metrics(R, Xf, out.obs_names, gene_species, demux))
-    if {"AD", "DP"} <= set(raw.obsm.keys()) and "snp_info" in raw.uns:
-        rows = raw.obs_names.get_indexer(out.obs_names)
+    counts = allele_counts(raw, out.obs_names) if "snp_info" in raw.uns else None
+    if counts is not None:
         m.update(genotype_metrics(
-            R, Xf, out.obs_names,
-            sp.csr_matrix(raw.obsm["AD"])[rows], sp.csr_matrix(raw.obsm["DP"])[rows],
+            R, Xf, out.obs_names, counts[0], counts[1],
             raw.uns["snp_info"], demux, min_site_depth=min_site_depth))
     else:
         m["genotype"] = False

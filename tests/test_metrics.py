@@ -193,7 +193,7 @@ def mixed_strains():
     cells = [f"c{i}" for i in range(n_cells)]
     X = rng.poisson(50, size=(n_cells, n_genes))
     raw = _adata(X, cells, [f"g{j}" for j in range(n_genes)])
-    raw.obsm["AD"], raw.obsm["DP"] = csr_matrix(AD), csr_matrix(DP)
+    raw.uns["genotype"] = {"AD": csr_matrix(AD), "DP": csr_matrix(DP), "barcodes": np.array(cells)}
     raw.uns["snp_info"] = snp_info
     demux = pd.DataFrame({"pool_id": "p", "cell_id": cells, "strain": strain,
                           "multiplet": False})

@@ -61,6 +61,8 @@ A method's per-cell estimate is the share of the cell's counts it removed, `1 �
 
 Pools without AD/DP give `genotype: false`.
 
+Don't expect `kendall_tau` near 1: ρ is itself an estimate from a few hundred informative reads per cell, so its noise limits any agreement, and the cells' true background fractions lie close together, so small errors reorder them. The best method in Janssen et al. reached τ ≈ 0.4.
+
 ## Environment and tests
 The plan's `py_metrics` env (`envs/py_metrics.yml`: anndata ≥ 0.11, which reads the anndataR string columns of the raw files).
 Tests: `conda env create -f environment.yml`, then `python -m pytest tests`.

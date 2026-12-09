@@ -13,6 +13,7 @@ An [omnibenchmark](https://omnibenchmark.org) module for the stage `AMBIENT_M`, 
 | `--demultiplexed_tsv` | DEMUX output (`cell_id`, `species`, `multiplet`, ...) |
 | `--output_dir`, `--name` | set by omnibenchmark (`--output ambient_metrics_json=PATH` with api 0.8) |
 | `--seed` (0) | seed for the cell sample of the alignment check |
+| `--min_site_depth` (100) | genotype metrics: minimum reads per SNP over all genotyped barcodes |
 
 Output: `<name>_ambient_metrics.json`.
 
@@ -40,6 +41,27 @@ In a human cell, counts on mouse genes can only be ambient RNA (and vice versa).
 | `<g>_cell_xspecies_frac_raw_median` / `_out_median` | per-cell median of the cross-species share | |
 
 Pools without both species give `barnyard: false` and `None` for these keys.
+
+### Genotype (mixed-strain pools, e.g. `janssen_kidney_2023`)
+Port of the genotype-based background estimate of Janssen et al. 2023 ([Hellmann-Lab/scRNA-seq_Contamination](https://github.com/Hellmann-Lab/scRNA-seq_Contamination)). Needs the cellsnp-lite allele counts in the raw h5ad (`uns['genotype']` = `AD`, `DP`: genotyped barcodes × SNPs, sparse, with their `barcodes`) and `uns['snp_info']` (one row per SNP column: `gt_<strain>`, `alt_frac_all`, `dp_total`), plus a DEMUX `strain` column.
+
+At a SNP where a cell's strain is homozygous, reads of the other allele are background. With `f` the share of that allele in the background pool (pseudobulk over all genotyped barcodes), the foreign reads are Binomial(n, ρ·f); ρ, the cell's background fraction, is fit per cell by maximum likelihood. Dividing by `f` corrects for background from same-genotype cells, which no SNP can see. Compared with the original: every homozygous site counts (not only strain-specific ones), sites with a non-0/0 call in BL6 (the reference strain, so any call there is an error) are dropped, and only SNPs with `dp_total ≥ --min_site_depth` (100) are used.
+
+A method's per-cell estimate is the share of the cell's counts it removed, `1 − out / raw` (clipped to [0, 1]). Keys exist for `all` and each strain:
+
+| key | meaning | ideal |
+|---|---|---|
+| `geno_<g>_cont_median` / `_umi_weighted` | genotype background fraction ρ (truth) | |
+| `geno_<g>_xgt_frac_raw` | visible cross-genotype share of reads at informative SNPs (≤ ρ) | |
+| `geno_<g>_removed_median` / `_umi_weighted` | fraction the method removed | ≈ ρ |
+| `geno_<g>_kendall_tau` | rank agreement of removed fraction with ρ over cells | 1 |
+| `geno_<g>_rmsle` | RMS of log1p(removed) − log1p(ρ) (Janssen et al.'s accuracy metric) | 0 |
+| `geno_<g>_diff_median` | median removed − ρ (> 0: over-correction) | 0 |
+| `geno_<g>_n_cells`, `_n_sites_median`, `geno_n_snps_used` | coverage | |
+
+Pools without AD/DP give `genotype: false`.
+
+Don't expect `kendall_tau` near 1: ρ is itself an estimate from a few hundred informative reads per cell, so its noise limits any agreement, and the cells' true background fractions lie close together, so small errors reorder them. The best method in Janssen et al. reached τ ≈ 0.4.
 
 ## Environment and tests
 The plan's `py_metrics` env (`envs/py_metrics.yml`: anndata ≥ 0.11, which reads the anndataR string columns of the raw files).

@@ -15,6 +15,11 @@ counts of the same cells (`rawdata_h5ad`), and writes one flat JSON of scalars.
    - fraction of own-species counts removed (should stay small: own-species
      ambient RNA exists too, so it is not 0 for a perfect method).
    Datasets without both species give None for these keys.
+3. Genotype (mixed-strain pools only, e.g. janssen_kidney_2023). At SNPs where
+   a cell's strain is homozygous, reads of the other allele are background.
+   A per-cell background fraction is fit from them (Janssen et al. 2023) and
+   compared with the fraction each method removed from that cell (Kendall
+   tau, RMSLE). Datasets without uns['genotype'] AD/DP give `genotype: false`.
 
 Everything is aligned by barcode and gene NAME, never by position: methods
 may reorder cells and genes. A name-independent check (correlation of matched
@@ -31,6 +36,7 @@ import anndata as ad
 import numpy as np
 import pandas as pd
 import scipy.sparse as sp
+from scipy.stats import kendalltau
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 from common import cli  # noqa: E402  (src/common, copied from boilerplate)
@@ -68,6 +74,8 @@ def parse_args(argv=None):
     cli.add_base_args(p)                  # --output_dir, --name
     cli.add_stage_args(p, "AMBIENT_M")    # --rawdata_h5ad, --filtered_h5ad, --demultiplexed_tsv
     p.add_argument("--seed", type=int, default=0, help="Seed for the alignment-check cell sample")
+    p.add_argument("--min_site_depth", type=int, default=100,
+                   help="Genotype metrics: use SNPs with at least this many reads over all genotyped barcodes")
     args = p.parse_args(rest)
     args.outputs = outputs
     return args
@@ -248,7 +256,179 @@ def barnyard_metrics(R, Xf, cells, gene_species, demux):
     return m
 
 
-def compute_metrics(raw, out, demux=None, seed=0):
+# ---------------------------------------------------------------- genotype (mixed strains)
+#
+# Port of the genotype-based background estimate of Janssen et al. 2023
+# (Hellmann-Lab/scRNA-seq_Contamination, genotype_estimation_functions.R).
+#
+# At a SNP where a cell's own strain is homozygous, reads carrying the other
+# allele can only be background. With rho the cell's background fraction and
+# f the share of the other allele in the background pool, the number of such
+# reads k out of n is Binomial(n, rho * f). f is the pseudobulk allele
+# fraction over all genotyped barcodes (uns['snp_info']['alt_frac_all'], or
+# 1 - it for 1/1 cells), which corrects for background from same-genotype
+# cells that is invisible at that SNP. rho is fit per cell by maximum
+# likelihood over all its informative SNPs.
+#
+# Differences from the original: every site where the cell's strain is
+# homozygous counts (not only the 6 strain-pattern classes), sites with a
+# non-0/0 call in the reference strain (BL6; any such call is an error) are
+# dropped, and the 1D MLE is solved by bisection on the score for all cells
+# at once (the log-likelihood is concave in rho).
+
+GENO_GROUP_KEYS = (
+    "n_cells", "n_sites_median", "xgt_frac_raw", "cont_median", "cont_umi_weighted",
+    "removed_median", "removed_umi_weighted", "kendall_tau", "rmsle", "diff_median",
+)
+REFERENCE_STRAIN = "BL6"
+
+
+def _geno_keys(strains):
+    keys = ["genotype", "geno_n_snps_used", "geno_n_cells_no_label", "geno_n_multiplets_skipped"]
+    for g in ["all"] + list(strains):
+        keys += [f"geno_{g}_{k}" for k in GENO_GROUP_KEYS]
+    return keys
+
+
+def _gt_codes(snp_info, strains):
+    """SNPs x strains int array: 0 = 0/0, 2 = 1/1, 1 = het, -1 = missing."""
+    G = np.full((len(snp_info), len(strains)), -1, dtype=np.int8)
+    for j, s in enumerate(strains):
+        g = snp_info[f"gt_{s}"].astype("string").fillna(".").str.replace("|", "/", regex=False).to_numpy()
+        G[g == "0/0", j] = 0
+        G[g == "1/1", j] = 2
+        G[np.isin(g, ["0/1", "1/0"]), j] = 1
+    return G
+
+
+def fit_rho(k, n, f, cell, n_cells, n_iter=60):
+    """Per-cell MLE of rho in k ~ Binomial(n, rho * f), entries grouped by `cell`.
+    Score: K/rho - sum (n - k) f / (1 - rho f); decreasing in rho (concave LL)."""
+    K = np.bincount(cell, weights=k, minlength=n_cells)
+    lo, hi = np.zeros(n_cells), np.ones(n_cells)
+    nk_f = (n - k) * f
+
+    def score(rho):
+        r = rho[cell]
+        return K / np.maximum(rho, 1e-300) - np.bincount(cell, weights=nk_f / (1 - r * f), minlength=n_cells)
+
+    # rho = 1 is the MLE if the score is still positive there (f < 1 keeps it finite)
+    at_one = score(np.full(n_cells, 1 - 1e-9)) > 0
+    for _ in range(n_iter):
+        mid = (lo + hi) / 2
+        pos = score(mid) > 0
+        lo = np.where(pos, mid, lo)
+        hi = np.where(pos, hi, mid)
+    rho = (lo + hi) / 2
+    rho[K == 0] = 0.0
+    rho[at_one & (K > 0)] = 1.0
+    return rho
+
+
+def genotype_metrics(R, Xf, cells, AD, DP, snp_info, demux, min_site_depth=100):
+    """Genotype-based background metrics.
+    R, Xf: raw / output counts of `cells` (same rows); AD, DP: cells x SNPs (same rows);
+    snp_info: DataFrame, one row per SNP column, gt_<strain> and alt_frac_all, dp_total;
+    demux: DEMUX output with cell_id, strain, multiplet."""
+    snp_info = pd.DataFrame(snp_info).reset_index(drop=True)
+    strains = [c[3:] for c in snp_info.columns if c.startswith("gt_")]
+    m = dict.fromkeys(_geno_keys(strains))
+    m["genotype"] = False
+    if demux is None or "strain" not in demux.columns or not strains:
+        return m
+    if AD.shape[1] != len(snp_info) or DP.shape != AD.shape:
+        raise ValueError("uns['genotype'] AD/DP columns don't match uns['snp_info'] rows")
+
+    G = _gt_codes(snp_info, strains)
+    alt_frac = pd.to_numeric(snp_info["alt_frac_all"], errors="coerce").to_numpy(dtype=float)
+    dp_total = pd.to_numeric(snp_info.get("dp_total", pd.Series(np.inf, index=snp_info.index)),
+                             errors="coerce").to_numpy(dtype=float)
+    site_ok = np.isfinite(alt_frac) & (dp_total >= min_site_depth)
+    if REFERENCE_STRAIN in strains:
+        site_ok &= G[:, strains.index(REFERENCE_STRAIN)] == 0
+    m["geno_n_snps_used"] = int(site_ok.sum())
+
+    d = demux.drop_duplicates("cell_id").set_index("cell_id").reindex(cells)
+    multiplet = d["multiplet"].astype(str).str.upper().eq("TRUE").to_numpy() \
+        if "multiplet" in d.columns else np.zeros(len(cells), dtype=bool)
+    strain = d["strain"].to_numpy(dtype=object)
+    labelled = pd.notna(d["strain"]).to_numpy() & np.isin(strain, strains)
+    m["genotype"] = True
+    m["geno_n_cells_no_label"] = int((~labelled).sum())
+    m["geno_n_multiplets_skipped"] = int((labelled & multiplet).sum())
+    use = np.where(labelled & ~multiplet)[0]
+    s_idx = np.array([strains.index(s) for s in strain[use]], dtype=int)
+
+    # informative entries: cell's strain homozygous at a usable site, with reads
+    DPu = sp.csr_matrix(DP)[use].tocoo()
+    ADu = sp.csr_matrix(AD)[use].tocsr()
+    c, j, n = DPu.row, DPu.col, DPu.data.astype(float)
+    a = np.asarray(ADu[c, j]).ravel().astype(float)
+    g = G[j, s_idx[c]]
+    ok = site_ok[j] & ((g == 0) | (g == 2)) & (n > 0)
+    c, j, n, a, g = c[ok], j[ok], n[ok], a[ok], g[ok]
+    k = np.where(g == 0, a, n - a)                       # reads of the foreign allele
+    f = np.where(g == 0, alt_frac[j], 1 - alt_frac[j])   # foreign-allele share of the background
+    ok = f > 0
+    c, n, k, f = c[ok], n[ok], k[ok], np.clip(f[ok], 1e-6, 1 - 1e-6)
+
+    n_use = len(use)
+    rho = fit_rho(k, n, f, c, n_use)
+    n_sites = np.bincount(c, minlength=n_use)
+    k_cell = np.bincount(c, weights=k, minlength=n_use)
+    n_cell = np.bincount(c, weights=n, minlength=n_use)
+
+    raw_tot = np.asarray(R[use].sum(axis=1)).ravel().astype(float)
+    out_tot = np.asarray(Xf[use].sum(axis=1)).ravel().astype(float)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        removed = np.where(raw_tot > 0, 1 - out_tot / raw_tot, np.nan)
+    has = (n_sites > 0) & np.isfinite(removed)
+
+    groups = {"all": has}
+    for si, s in enumerate(strains):
+        groups[s] = has & (s_idx == si)
+    for gname, sel in groups.items():
+        p = f"geno_{gname}_"
+        m[p + "n_cells"] = int(sel.sum())
+        if not sel.any():
+            continue
+        rh, rm, w = rho[sel], np.clip(removed[sel], 0, 1), raw_tot[sel]
+        m[p + "n_sites_median"] = _f(np.median(n_sites[sel]))
+        m[p + "xgt_frac_raw"] = _ratio(k_cell[sel].sum(), n_cell[sel].sum())
+        m[p + "cont_median"] = _f(np.median(rh))
+        m[p + "cont_umi_weighted"] = _ratio((rh * w).sum(), w.sum())
+        m[p + "removed_median"] = _f(np.median(rm))
+        m[p + "removed_umi_weighted"] = _ratio((rm * w).sum(), w.sum())
+        m[p + "diff_median"] = _f(np.median(rm - rh))
+        m[p + "rmsle"] = _f(np.sqrt(np.mean((np.log1p(rm) - np.log1p(rh)) ** 2)))
+        if sel.sum() >= 3 and np.std(rm) > 0 and np.std(rh) > 0:
+            m[p + "kendall_tau"] = _f(kendalltau(rh, rm).statistic)
+    return m
+
+
+def allele_counts(adata, cells=None):
+    """AD, DP (cells x SNPs, csr) for `cells` (default: adata.obs_names).
+
+    Read from uns['genotype'] = {AD, DP, barcodes}: genotyped barcodes x SNPs,
+    row i = barcodes[i]. Cells that were not genotyped get zero rows. Returns
+    None when the dataset has no allele counts."""
+    g = adata.uns.get("genotype") if hasattr(adata.uns, "get") else None
+    if g is None or "AD" not in g or "DP" not in g:
+        return None
+    cells = adata.obs_names if cells is None else cells
+    bcs = pd.Index(np.asarray(g["barcodes"]).astype(str))
+    idx = bcs.get_indexer(pd.Index(cells).astype(str))
+    present = idx >= 0
+    keep = sp.diags(present.astype(np.float64))
+
+    def rows(M):
+        M = sp.csr_matrix(M)
+        return sp.csr_matrix(keep @ M[np.where(present, idx, 0)])
+
+    return rows(g["AD"]), rows(g["DP"])
+
+
+def compute_metrics(raw, out, demux=None, seed=0, min_site_depth=100):
     """All metrics for one method output `out` vs. the raw droplets `raw` (AnnData)."""
     m, R, Xf, out = align(raw, out)
     m.update(inflation_metrics(R, Xf, seed=seed))
@@ -257,6 +437,13 @@ def compute_metrics(raw, out, demux=None, seed=0):
     else:
         gene_species = np.full(out.n_vars, None, dtype=object)
     m.update(barnyard_metrics(R, Xf, out.obs_names, gene_species, demux))
+    counts = allele_counts(raw, out.obs_names) if "snp_info" in raw.uns else None
+    if counts is not None:
+        m.update(genotype_metrics(
+            R, Xf, out.obs_names, counts[0], counts[1],
+            raw.uns["snp_info"], demux, min_site_depth=min_site_depth))
+    else:
+        m["genotype"] = False
     return m
 
 
@@ -277,7 +464,7 @@ def main():
     print(f"  output: {out.n_obs} cells x {out.n_vars} genes; raw subset: {raw.n_obs} cells; "
           f"demux: {len(demux)} rows")
 
-    metrics = compute_metrics(raw, out, demux=demux, seed=args.seed)
+    metrics = compute_metrics(raw, out, demux=demux, seed=args.seed, min_site_depth=args.min_site_depth)
     path = output_path(args)
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w") as fh:
